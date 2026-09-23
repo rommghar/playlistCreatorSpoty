@@ -7,7 +7,6 @@ import http.server
 import json
 import re
 import secrets
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +20,9 @@ ENV_FILE = SCRIPT_DIR / ".env.spotify"
 TOKEN_FILE = SCRIPT_DIR / ".spotify_token.json"
 
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
+REQUEST_TIMEOUT_SECONDS = 20
+AUTHORIZATION_TIMEOUT_SECONDS = 300
+MAX_REQUEST_RETRIES = 3
 
 SCOPES = [
     "playlist-modify-private",
@@ -246,13 +248,18 @@ def refresh_access_token(
 
     try:
         with urllib.request.urlopen(
-            request
+            request,
+            timeout=REQUEST_TIMEOUT_SECONDS,
         ) as response:
             token_data = json.loads(
                 response.read()
             )
 
-    except urllib.error.HTTPError:
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        TimeoutError,
+    ):
         return None
 
     token_data["refresh_token"] = (
@@ -311,17 +318,18 @@ def authorize(client_id):
     OAuthHandler.error = None
     OAuthHandler.received_state = None
 
-    server = http.server.HTTPServer(
-        ("127.0.0.1", 8888),
-        OAuthHandler,
-    )
+    try:
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 8888),
+            OAuthHandler,
+        )
+    except OSError as error:
+        raise RuntimeError(
+            "Could not start the local authorization server on "
+            "127.0.0.1:8888. Is another instance running?"
+        ) from error
 
-    thread = threading.Thread(
-        target=server.handle_request,
-        daemon=True,
-    )
-
-    thread.start()
+    server.timeout = 0.2
 
     print()
     print(
@@ -329,15 +337,34 @@ def authorize(client_id):
     )
     print()
 
-    webbrowser.open(auth_url)
+    browser_opened = webbrowser.open(auth_url)
 
-    while (
+    if not browser_opened:
+        print("Could not open a browser. Open this URL manually:")
+        print(auth_url)
+        print()
+
+    deadline = time.monotonic() + AUTHORIZATION_TIMEOUT_SECONDS
+
+    try:
+        while (
+            OAuthHandler.authorization_code is None
+            and OAuthHandler.error is None
+            and time.monotonic() < deadline
+        ):
+            server.handle_request()
+    finally:
+        server.server_close()
+
+    if (
         OAuthHandler.authorization_code is None
         and OAuthHandler.error is None
     ):
-        time.sleep(0.2)
-
-    server.server_close()
+        raise RuntimeError(
+            "Spotify authorization timed out after "
+            f"{AUTHORIZATION_TIMEOUT_SECONDS // 60} minutes. "
+            "Run the script again to retry."
+        )
 
     if OAuthHandler.error:
         raise RuntimeError(
@@ -372,7 +399,8 @@ def authorize(client_id):
     )
 
     with urllib.request.urlopen(
-        request
+        request,
+        timeout=REQUEST_TIMEOUT_SECONDS,
     ) as response:
         token = json.loads(
             response.read()
@@ -459,31 +487,66 @@ def spotify_request(
         ),
     )
 
-    try:
-        with urllib.request.urlopen(
-            request
-        ) as response:
-            body = response.read()
+    for attempt in range(MAX_REQUEST_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            ) as response:
+                body = response.read()
 
-            if not body:
-                return {}
+                if not body:
+                    return {}
 
-            return json.loads(body)
+                return json.loads(body)
 
-    except urllib.error.HTTPError as error:
-        body = error.read().decode(
-            errors="replace"
-        )
+        except urllib.error.HTTPError as error:
+            retryable = (
+                method == "GET"
+                and (error.code == 429 or 500 <= error.code < 600)
+            )
 
-        print()
-        print(
-            f"Spotify API error: "
-            f"HTTP {error.code}"
-        )
-        print(body)
-        print()
+            if retryable and attempt < MAX_REQUEST_RETRIES:
+                retry_after = error.headers.get("Retry-After")
 
-        raise
+                try:
+                    delay = max(float(retry_after), 0)
+                except (TypeError, ValueError):
+                    delay = 2 ** attempt
+
+                print(
+                    "Spotify temporarily rejected the request "
+                    f"(HTTP {error.code}). Retrying in {delay:g}s..."
+                )
+                time.sleep(delay)
+                continue
+
+            body = error.read().decode(errors="replace")
+
+            print()
+            print(
+                f"Spotify API error: "
+                f"HTTP {error.code}"
+            )
+            print(body)
+            print()
+
+            raise
+
+        except (urllib.error.URLError, TimeoutError) as error:
+            if method == "GET" and attempt < MAX_REQUEST_RETRIES:
+                delay = 2 ** attempt
+                print(
+                    "Network error while contacting Spotify. "
+                    f"Retrying in {delay}s..."
+                )
+                time.sleep(delay)
+                continue
+
+            raise RuntimeError(
+                "Could not reach Spotify after "
+                f"{attempt + 1} attempt(s): {error}"
+            ) from error
 
 
 def extract_playlist_id(value):
