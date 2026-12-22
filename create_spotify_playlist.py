@@ -631,6 +631,72 @@ def get_playlist_items(
     return items
 
 
+def export_playlist_tracks(
+    access_token,
+    playlist_reference,
+    output_filename,
+):
+    """Export a Spotify playlist to the input format used by this script."""
+    print("Resolving playlist...")
+
+    playlist_id = resolve_playlist_id(
+        access_token,
+        playlist_reference,
+    )
+    playlist = get_playlist(
+        access_token,
+        playlist_id,
+    )
+
+    print(f"Playlist: {playlist.get('name')}")
+    print("Reading playlist tracks...")
+
+    items = get_playlist_items(
+        access_token,
+        playlist_id,
+    )
+    lines = []
+    skipped = 0
+
+    for item in items:
+        track = item.get("item")
+
+        if not track or track.get("type") != "track":
+            skipped += 1
+            continue
+
+        artists = ", ".join(
+            artist.get("name", "Unknown artist")
+            for artist in track.get("artists", [])
+        )
+        title = track.get("name", "Unknown title")
+
+        # A track name or artist with a line break would corrupt the
+        # one-track-per-line format understood by load_playlist_file().
+        artists = " ".join(artists.splitlines())
+        title = " ".join(title.splitlines())
+
+        if not artists or not title:
+            skipped += 1
+            continue
+
+        lines.append(f"{artists} - {title}")
+
+    output_path = Path(output_filename)
+    output_path.write_text(
+        "\n".join(lines) + ("\n" if lines else ""),
+        encoding="utf-8",
+    )
+
+    print()
+    print(f"Exported tracks: {len(lines)}")
+
+    if skipped:
+        print(f"Skipped non-track items: {skipped}")
+
+    print(f"File created: {output_path}")
+
+
 def get_current_user_playlists(access_token):
     """Return every playlist visible in the current user's library."""
     playlists = []
@@ -953,6 +1019,7 @@ def main():
 
     parser.add_argument(
         "tracks_file",
+        nargs="?",
         help=(
             "Text file containing tracks in "
             "'Artist - Song' format."
@@ -976,7 +1043,67 @@ def main():
         ),
     )
 
+    parser.add_argument(
+        "--export",
+        "--export-playlist",
+        dest="export_playlist",
+        metavar="PLAYLIST",
+        help=(
+            "Export a Spotify playlist (name, ID, URL, or URI) "
+            "to a text file."
+        ),
+    )
+
+    parser.add_argument(
+        "--output",
+        default="playlist-export.txt",
+        help=(
+            "Output file for --export "
+            "(default: playlist-export.txt)."
+        ),
+    )
+
     args = parser.parse_args()
+
+    # Keep the existing convenient form:
+    #   script.py tracks.txt --playlist "Existing playlist"
+    # With both positional arguments optional (so --export needs neither),
+    # argparse assigns a lone positional argument to playlist_name first.
+    if (
+        args.playlist
+        and args.tracks_file is None
+        and args.playlist_name
+    ):
+        args.tracks_file = args.playlist_name
+        args.playlist_name = None
+
+    if args.export_playlist:
+        if args.playlist_name or args.tracks_file or args.playlist:
+            parser.error(
+                "--export cannot be combined with playlist_name, "
+                "tracks_file, or --playlist."
+            )
+
+        client_id = load_env_file()
+        access_token = get_access_token(client_id)
+
+        print()
+        print("======================================")
+        print(f"  Exporting playlist: {args.export_playlist}")
+        print("======================================")
+        print()
+
+        export_playlist_tracks(
+            access_token,
+            args.export_playlist,
+            args.output,
+        )
+        return
+
+    if args.tracks_file is None:
+        parser.error(
+            "tracks_file is required unless --export is specified."
+        )
 
     # An existing playlist does not need a name.
     if args.playlist is None and not args.playlist_name:

@@ -68,6 +68,19 @@ python3 create_spotify_playlist.py mi-lista.txt \
   --playlist "Country para manejar" --dry-run
 ```
 
+Exportar una playlist a un TXT para compartirla (cada línea queda en formato
+`Artista - Canción` y puede usarse luego como archivo de entrada):
+
+```bash
+python3 create_spotify_playlist.py \
+  --export "Country para manejar" \
+  --output country-para-compartir.txt
+```
+
+`--export` también acepta una URL, URI o ID de playlist. Si no se indica
+`--output`, crea `playlist-export.txt` en la carpeta actual. Los episodios u
+otros ítems que no sean canciones se omiten del archivo.
+
 ## Coincidencias y duplicados
 
 - Una coincidencia exacta se agrega automáticamente.
